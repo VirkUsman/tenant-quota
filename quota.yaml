@@ -1,0 +1,26 @@
+# Per-tenant quotas. A tenant not listed here gets "default".
+#   rate           tokens added per second (0 turns the rate check off)
+#   burst          bucket size; the bucket starts full
+#   max_concurrent live leases allowed (0 turns the concurrency check off)
+#   lease_ttl      a lease unrenewed for this long is gone
+default:
+  rate: 100
+  burst: 200
+  max_concurrent: 20
+  lease_ttl: 30s
+
+tenants:
+  acme:
+    rate: 1000
+    burst: 2000
+    max_concurrent: 100
+    lease_ttl: 10s
+  free-tier:
+    rate: 5
+    burst: 10
+    max_concurrent: 2
+  # Used by cmd/loadgen. Generous so the tool measures the service, not the limit.
+  load-0: {rate: 1000000, burst: 1000000, max_concurrent: 1000000, lease_ttl: 30s}
+  load-1: {rate: 1000000, burst: 1000000, max_concurrent: 1000000, lease_ttl: 30s}
+  load-2: {rate: 1000000, burst: 1000000, max_concurrent: 1000000, lease_ttl: 30s}
+  load-3: {rate: 1000000, burst: 1000000, max_concurrent: 1000000, lease_ttl: 30s}

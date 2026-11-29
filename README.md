@@ -50,10 +50,21 @@ concurrency refusal spends no tokens, a rate refusal takes no lease.
 **Time comes from Redis.** Refill and lease expiry are computed from the Redis
 `TIME` command inside the script. Client and server clocks are never compared,
 so skewed hosts cannot hand out extra tokens or keep a lease alive too long.
+Redis's own clock can still step backwards (a failover to a replica whose clock
+is behind, or an NTP step). The script then restarts the refill from the new
+"now" instead of waiting for the clock to pass the stored timestamp again, so
+the tenant loses at most the refill for the backward gap. Lease expiry scores
+are not rewritten: after a backward step leases live longer than their TTL by
+the size of the step, which errs on the side of holding the slot.
 
 **Integer tokens.** The bucket stores micro-tokens as integers and refills by
 `elapsed_microseconds * rate`. There is no float accumulation, and a very low
 rate still refills (the timestamp only moves when at least one micro-token was added).
+The stored count is capped to the current burst on every call, so a reload that
+lowers burst takes effect at once. Expiry and retry times are capped at 30 days,
+which keeps a tiny rate with a large burst from producing a number `PEXPIRE`
+rejects. The cost of that cap: a bucket that needs more than 30 days to refill
+is forgotten after 30 idle days and comes back full.
 
 **Leases are a sorted set scored by expiry.** Count live leases with
 `ZREMRANGEBYSCORE` then `ZCARD`. A crashed client costs nothing but its TTL.
@@ -99,6 +110,26 @@ counted as `other`, so a client inventing tenant names cannot create unbounded s
 - **Denied calls still cost a round trip.** There is no local cache of "this
   tenant is empty". It would cut load but would break the exactness the tests check.
 
+## Review findings
+
+Each row has a test in `internal/limiter/review_test.go` that failed before the fix.
+
+| What | Why it mattered | Fix |
+|---|---|---|
+| Stored tokens were only capped to the burst when a refill added something | After a reload lowered burst from 100 to 5, 7 calls in a row were granted (the test sends 50 at a rate of 0.001/s) | Cap on every call |
+| A stored timestamp in the future (Redis clock stepped back) was kept and elapsed clamped to zero | No refill at all until Redis's clock passed the old timestamp: a one hour step meant one hour of refusals for that tenant. The test saw a refusal 50 ms after the step at 1000 tokens/s | Rebase the timestamp to now, and persist that on a refusal too |
+| Refill time for the key's `PEXPIRE` was `burst / rate` with no bound | Rate 1e-9 with burst 2^31 made `PEXPIRE` fail with "value is not an integer or out of range". Lua scripts are not rolled back, so the `HSET` that spent the tokens had already run and the caller got an error | Expiry and retry capped at 30 days |
+| CI never ran: `QUOTA_TEST_REDIS` used `job.services` in job-level `env` | GitHub rejects the `job` context there, so every push failed in 0 s with "workflow file issue" | The variable moved into the test step |
+
+Checked and left as is: the acquire script is one `EVALSHA`, so the bucket and
+lease checks are atomic and a refusal writes nothing (apart from the clock
+rebase above); refill is integer micro-tokens times rate with no accumulation of
+float error; retry times are correct to the millisecond; a lease that expires
+between the client's last use and its `Release` reports `false` and is still
+removed; the bucket key's TTL is the time to refill plus one second and the
+lease set's TTL follows the longest lease, so idle tenants leave nothing behind.
+Redis failure is fail closed and `TestBackendDownIsUnavailable` covers it.
+
 ## Run it
 
 ```sh
@@ -122,7 +153,7 @@ The tests run against a real Redis. If `QUOTA_TEST_REDIS=host:port` is set
 run `docker run redis:7.4-alpine` on a random host port and remove the
 container when they finish. With neither, the integration tests skip.
 
-21 tests, all passing with `-race` (macOS, Apple Silicon, Redis 7.4 in Docker via Colima). The ones that matter:
+24 tests, all passing with `-race` (macOS, Apple Silicon, Redis 7.4 in Docker via Colima). The ones that matter:
 
 | Test | What it proves |
 |---|---|
@@ -159,6 +190,16 @@ tenants with limits high enough that nothing was denied.
 | stream, Acquire + Release, 64 workers | 11,982 | 2.54 ms | 5.28 ms | 10.67 ms |
 | unary, tokens only (no lease), 64 workers | 24,222 | 2.55 ms | 4.79 ms | 7.49 ms |
 | unary, Acquire + Release, 1 worker | 634 | 0.66 ms | 3.59 ms | 6.94 ms |
+
+Rerun after the script changes, same commands, load average about 4 to 5:
+
+| Run | Acquires/s | Acquire p50 | p99 | p99.9 |
+|---|---|---|---|---|
+| unary, Acquire + Release, 64 workers | 15,704 | 2.01 ms | 3.30 ms | 3.90 ms |
+| unary, tokens only (no lease), 64 workers | 30,957 | 2.02 ms | 3.38 ms | 4.01 ms |
+
+These are higher than the first table because the machine was less loaded, not
+because the script got faster: the change adds one `math.min` per call.
 
 Release latency in each run matched Acquire within a few percent. In the
 lease runs the service handled about 24,700 calls/s (Acquire plus Release).

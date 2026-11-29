@@ -1,0 +1,88 @@
+syntax = "proto3";
+
+package quota.v1;
+
+option go_package = "github.com/VirkUsman/tenant-quota/gen/quota/v1;quotav1";
+
+import "google/protobuf/duration.proto";
+
+service Quota {
+  // Acquire spends tokens from the tenant's bucket and, when the tenant has a
+  // concurrency limit, takes a lease. Both succeed or neither is taken.
+  rpc Acquire(AcquireRequest) returns (AcquireResponse);
+
+  // Release gives a lease back. Releasing an unknown or expired lease is not an error.
+  rpc Release(ReleaseRequest) returns (ReleaseResponse);
+
+  // Renew pushes a lease's expiry out by its TTL.
+  rpc Renew(RenewRequest) returns (RenewResponse);
+
+  // Session carries many Acquire and Release calls over one stream. Leases
+  // taken on a stream are renewed by the server while the stream is open and
+  // released when it closes for any reason.
+  rpc Session(stream SessionRequest) returns (stream SessionResponse);
+}
+
+enum DenyReason {
+  DENY_REASON_UNSPECIFIED = 0;
+  DENY_REASON_RATE = 1;
+  DENY_REASON_CONCURRENCY = 2;
+  DENY_REASON_COST_EXCEEDS_BURST = 3;
+}
+
+message AcquireRequest {
+  string tenant = 1;
+  // Tokens to spend. Zero means "no rate check, concurrency only".
+  uint32 tokens = 2;
+  // Skip the lease even if the tenant has a concurrency limit.
+  bool no_lease = 3;
+}
+
+message AcquireResponse {
+  bool granted = 1;
+  string lease_id = 2;
+  DenyReason deny_reason = 3;
+  // Whole tokens left in the bucket after this call.
+  uint64 remaining_tokens = 4;
+  // On denial, how long until the same request could succeed.
+  google.protobuf.Duration retry_after = 5;
+}
+
+message ReleaseRequest {
+  string tenant = 1;
+  string lease_id = 2;
+}
+
+message ReleaseResponse {
+  // False when the lease was already released or had expired.
+  bool released = 1;
+}
+
+message RenewRequest {
+  string tenant = 1;
+  string lease_id = 2;
+}
+
+message RenewResponse {
+  // False when the lease had already expired. It is gone and cannot be revived.
+  bool renewed = 1;
+}
+
+message SessionRequest {
+  // Echoed back on the matching response.
+  string request_id = 1;
+  oneof op {
+    AcquireRequest acquire = 2;
+    ReleaseRequest release = 3;
+  }
+}
+
+message SessionResponse {
+  string request_id = 1;
+  oneof result {
+    AcquireResponse acquire = 2;
+    ReleaseResponse release = 3;
+    // Set when the request itself was bad or the backend failed.
+    string error = 4;
+  }
+}

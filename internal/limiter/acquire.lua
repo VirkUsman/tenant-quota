@@ -11,6 +11,10 @@
 -- reason: 0 none, 1 rate, 2 concurrency, 3 cost above burst
 
 local MICRO = 1000000
+-- Upper bound for any expiry or retry this script hands to Redis or the
+-- caller: 30 days. A very slow rate with a large burst would otherwise give
+-- a refill time PEXPIRE rejects, and the script would fail after HSET.
+local MAX_MS = 30 * 24 * 3600 * 1000
 local t = redis.call('TIME')
 local now_us = t[1] * MICRO + t[2]
 local now_ms = math.floor(now_us / 1000)
@@ -27,6 +31,7 @@ local use_bucket = rate > 0
 local cap = burst * MICRO
 local tokens = cap
 local ts = now_us
+local rebased = false
 
 if use_bucket then
   if cost > burst then
@@ -35,14 +40,21 @@ if use_bucket then
   local h = redis.call('HMGET', KEYS[1], 't', 'ts')
   local stored = tonumber(h[1])
   if stored ~= nil then
-    tokens = stored
+    -- Cap even when nothing is added: a reload may have lowered burst.
+    tokens = math.min(cap, stored)
     ts = tonumber(h[2])
     local elapsed = now_us - ts
-    if elapsed < 0 then elapsed = 0 end
-    local add = math.floor(elapsed * rate)
-    if add > 0 then
-      tokens = math.min(cap, tokens + add)
+    if elapsed < 0 then
+      -- Redis's clock went backwards (failover, NTP step). Restart the
+      -- refill from now rather than wait for the clock to pass ts again.
       ts = now_us
+      rebased = true
+    else
+      local add = math.floor(elapsed * rate)
+      if add > 0 then
+        tokens = math.min(cap, tokens + add)
+        ts = now_us
+      end
     end
   end
 end
@@ -52,7 +64,7 @@ local retry_ms = 0
 
 if use_bucket and cost > 0 and tokens < cost * MICRO then
   reason = 1
-  retry_ms = math.ceil(((cost * MICRO - tokens) / rate) / 1000)
+  retry_ms = math.min(MAX_MS, math.ceil(((cost * MICRO - tokens) / rate) / 1000))
 end
 
 if want_lease then
@@ -65,6 +77,9 @@ if want_lease then
 end
 
 if reason ~= 0 then
+  if rebased then
+    redis.call('HSET', KEYS[1], 't', string.format('%.0f', tokens), 'ts', string.format('%.0f', ts))
+  end
   return {0, reason, math.floor(tokens / MICRO), retry_ms}
 end
 
@@ -72,7 +87,7 @@ if use_bucket then
   tokens = tokens - cost * MICRO
   redis.call('HSET', KEYS[1], 't', string.format('%.0f', tokens), 'ts', string.format('%.0f', ts))
   -- Keep the key until the bucket would be full again, plus a second of slack.
-  local refill_ms = math.ceil(cap / rate / 1000) + 1000
+  local refill_ms = math.min(MAX_MS, math.ceil(cap / rate / 1000) + 1000)
   redis.call('PEXPIRE', KEYS[1], refill_ms)
 end
 

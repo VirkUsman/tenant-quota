@@ -18,8 +18,6 @@ jobs:
           --health-interval 2s
           --health-timeout 2s
           --health-retries 15
-    env:
-      QUOTA_TEST_REDIS: 127.0.0.1:${{ job.services.redis.ports['6379'] }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -45,6 +43,9 @@ jobs:
           buf generate
           git diff --exit-code -- gen
       - name: Tests against the Redis service, race detector on
+        # The job context is only readable inside steps, not in job-level env.
+        env:
+          QUOTA_TEST_REDIS: 127.0.0.1:${{ job.services.redis.ports['6379'] }}
         run: go test -race -count=1 -v ./...
 
   docker:

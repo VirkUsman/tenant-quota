@@ -175,8 +175,7 @@ func (sl *streamLeases) add(tenant, id string) {
 	}
 	h := &held{tenant: tenant}
 	every := sl.s.lim.LeaseTTL(tenant) / 3
-	var tick func()
-	tick = func() {
+	tick := func() {
 		sl.mu.Lock()
 		cur, ok := sl.held[id]
 		sl.mu.Unlock()
